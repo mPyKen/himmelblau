@@ -58,7 +58,7 @@ pub mod module;
 
 use std::convert::TryFrom;
 use std::ffi::{CStr, CString};
-use std::io;
+use std::io::{self, IsTerminal};
 
 use himmelblau::error::MsalError;
 use himmelblau::{AuthOption, PublicClientApplication};
@@ -159,17 +159,25 @@ pam_hooks!(PamKanidm);
 
 pub struct PamConvMessagePrinter {
     conv: Arc<Mutex<PamConv>>,
+    supports_terminal_qr: bool,
 }
 
 impl PamConvMessagePrinter {
-    pub fn new(conv: Arc<Mutex<PamConv>>) -> Self {
-        Self { conv }
+    pub fn new(conv: Arc<Mutex<PamConv>>, supports_terminal_qr: bool) -> Self {
+        Self {
+            conv,
+            supports_terminal_qr,
+        }
     }
 }
 
 impl MessagePrinter for PamConvMessagePrinter {
     fn supports_gdm_browser(&self) -> bool {
         true
+    }
+
+    fn supports_terminal_qr(&self) -> bool {
+        self.supports_terminal_qr
     }
 
     fn print_text(&self, msg: &str) {
@@ -207,6 +215,15 @@ impl MessagePrinter for PamConvMessagePrinter {
     }
 }
 
+fn should_render_terminal_qr(
+    service: &str,
+    is_remote: bool,
+    stdout_is_terminal: bool,
+    stderr_is_terminal: bool,
+) -> bool {
+    !is_remote && !service.contains("gdm") && (stdout_is_terminal || stderr_is_terminal)
+}
+
 pub struct KeyringCaptureMessagePrinter {
     inner: Arc<dyn MessagePrinter>,
     captured: Arc<Mutex<Option<String>>>,
@@ -223,8 +240,16 @@ impl MessagePrinter for KeyringCaptureMessagePrinter {
         self.inner.supports_gdm_browser()
     }
 
+    fn supports_terminal_qr(&self) -> bool {
+        self.inner.supports_terminal_qr()
+    }
+
     fn print_text(&self, msg: &str) {
         self.inner.print_text(msg);
+    }
+
+    fn print_sensitive(&self, msg: &str) {
+        self.inner.print_sensitive(msg);
     }
 
     fn print_error(&self, msg: &str) {
@@ -636,7 +661,15 @@ impl PamHooks for PamKanidm {
 
         let set_authtok = opts.set_authtok;
         let keyring_secret = Arc::new(Mutex::new(authtok.clone()));
-        let base_printer: Arc<dyn MessagePrinter> = Arc::new(PamConvMessagePrinter::new(conv));
+        let base_printer: Arc<dyn MessagePrinter> = Arc::new(PamConvMessagePrinter::new(
+            conv,
+            should_render_terminal_qr(
+                &service,
+                is_remote,
+                std::io::stdout().is_terminal(),
+                std::io::stderr().is_terminal(),
+            ),
+        ));
         let daemon_client =
             match wait_for_daemon_client(cfg.get_socket_path().as_str(), &base_printer) {
                 Ok(client) => client,
@@ -996,7 +1029,7 @@ impl PamHooks for PamKanidm {
                         }
                     };
 
-                    let msg_printer = Arc::new(PamConvMessagePrinter::new(conv));
+                    let msg_printer = Arc::new(PamConvMessagePrinter::new(conv, false));
                     let authority_host = match cfg.get_authority_host_for_account(&account_id) {
                         Some(host) => host,
                         None => return PamResultCode::PAM_AUTH_ERR,
@@ -1014,6 +1047,7 @@ impl PamHooks for PamKanidm {
                         &fido_presence_prompt,
                     ) {
                         Ok(assertion) => assertion,
+                        Err(PamResultCode::PAM_ABORT) => return PamResultCode::PAM_ABORT,
                         Err(e) => {
                             msg_printer.print_text(&tr_fmt(
                                 "{code}: {message}\nIf you are now prompted for a password from pam_unix, please disregard the prompt, go back and try again.",
@@ -1023,7 +1057,7 @@ impl PamHooks for PamKanidm {
                                 ],
                             ));
                             thread::sleep(Duration::from_secs(2));
-                            // Abort the auth attempt, and don't continue executing the stack
+                            // End this Himmelblau attempt; PAM controls determine stack fallback.
                             return PamResultCode::PAM_ABORT;
                         }
                     };
@@ -1311,6 +1345,20 @@ mod tests {
     use super::*;
 
     struct TestPrinter(Option<String>);
+
+    #[test]
+    fn test_should_render_terminal_qr_only_for_local_terminal_pam() {
+        assert!(should_render_terminal_qr("login", false, true, false));
+        assert!(should_render_terminal_qr("login", false, false, true));
+        assert!(!should_render_terminal_qr("login", false, false, false));
+        assert!(!should_render_terminal_qr("remote:sshd", true, true, true));
+        assert!(!should_render_terminal_qr(
+            "gdm-password",
+            false,
+            true,
+            true
+        ));
+    }
 
     impl MessagePrinter for TestPrinter {
         fn print_text(&self, _: &str) {}

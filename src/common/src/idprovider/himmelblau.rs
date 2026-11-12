@@ -98,6 +98,50 @@ const THROTTLING_ERROR: u32 = 90055;
 // AADSTS90006: ExternalServerRetryableError - The service is temporarily unavailable.
 const RETRYABLE_ERROR: u32 = 90006;
 
+async fn retry_edge_prt_exchange<T>(
+    result: Result<T, MsalError>,
+    client_id: Option<&str>,
+    retry: impl std::future::Future<Output = Result<T, MsalError>>,
+) -> Result<T, MsalError> {
+    // Conditional Access can refuse the Edge Browser app right after
+    // the device join and Intune enrollment (AADSTS530003, "device is
+    // required to be managed"). The other token paths retry with the
+    // default app ID; without that here, the Hello PIN setup on a
+    // first logon is denied and the user has to sign in again.
+    // An SSPR demand or a device-removal error is not retried: it
+    // goes to its own handling below, as in the other token paths.
+    let retry_with_default_app = client_id == Some(EDGE_BROWSER_CLIENT_ID)
+        && match &result {
+            Err(e) if is_sspr_required(e) => false,
+            Err(MsalError::AcquireTokenFailed(e)) => {
+                !e.error_codes.contains(&CONSENT_REQUIRED)
+                    && !is_device_removed_error(&e.error_codes)
+            }
+            Err(MsalError::AADSTSError(e)) => !is_device_removed_error(&[e.code]),
+            _ => false,
+        };
+    if !retry_with_default_app {
+        return result;
+    }
+    info!(
+        error = ?result.as_ref().err(),
+        "Token acquisition failed with Edge Browser app. \
+         Retrying with default app ID."
+    );
+    match retry.await {
+        // A transport failure on the retry must not turn the Edge
+        // denial into an offline success: keep the original result.
+        Err(MsalError::RequestFailed(_)) => {
+            warn!(
+                "Retry with default app ID did not reach Entra. \
+                 Keeping the Edge Browser app result."
+            );
+            result
+        }
+        other => other,
+    }
+}
+
 fn unexpired_prt_entry(prt: SealedData, prt_expired: bool) -> Option<RefreshCacheEntry> {
     (!prt_expired).then_some(RefreshCacheEntry::Prt(prt))
 }
@@ -2703,58 +2747,27 @@ impl IdProvider for HimmelblauProvider {
                                 None,
                                 None,
                             ).await;
-                        // Conditional Access can refuse the Edge Browser app right after
-                        // the device join and Intune enrollment (AADSTS530003, "device is
-                        // required to be managed"). The other token paths retry with the
-                        // default app ID; without that here, the Hello PIN setup on a
-                        // first logon is denied and the user has to sign in again.
-                        // An SSPR demand or a device-removal error is not retried: it
-                        // goes to its own handling below, as in the other token paths.
-                        let retry_with_default_app = client_id == Some(EDGE_BROWSER_CLIENT_ID)
-                            && match &prt_exchange_result {
-                                Err(e) if is_sspr_required(e) => false,
-                                Err(MsalError::AcquireTokenFailed(e)) => {
-                                    !e.error_codes.contains(&CONSENT_REQUIRED)
-                                        && !is_device_removed_error(&e.error_codes)
-                                }
-                                Err(MsalError::AADSTSError(e)) => !is_device_removed_error(&[e.code]),
-                                _ => false,
-                            };
-                        let prt_exchange_result = if retry_with_default_app {
-                            info!(
-                                error = ?prt_exchange_result.as_ref().err(),
-                                "Token acquisition failed with Edge Browser app. \
-                                 Retrying with default app ID."
-                            );
-                            let retry_result = self
-                                .client
-                                .lock()
-                                .await
-                                .exchange_prt_for_access_token(
-                                    &prt,
-                                    scopes,
-                                    None,
-                                    Some(DEFAULT_APP_ID),
-                                    tpm,
-                                    machine_key,
-                                    None,
-                                    None,
-                                ).await;
-                            match retry_result {
-                                // A transport failure on the retry must not turn the Edge
-                                // denial into an offline success: keep the original result.
-                                Err(MsalError::RequestFailed(_)) => {
-                                    warn!(
-                                        "Retry with default app ID did not reach Entra. \
-                                         Keeping the Edge Browser app result."
-                                    );
-                                    prt_exchange_result
-                                }
-                                other => other,
-                            }
-                        } else {
-                            prt_exchange_result
-                        };
+                        let prt_exchange_result = retry_edge_prt_exchange(
+                            prt_exchange_result,
+                            client_id,
+                            async {
+                                self.client
+                                    .lock()
+                                    .await
+                                    .exchange_prt_for_access_token(
+                                        &prt,
+                                        scopes,
+                                        None,
+                                        Some(DEFAULT_APP_ID),
+                                        tpm,
+                                        machine_key,
+                                        None,
+                                        None,
+                                    )
+                                    .await
+                            },
+                        )
+                        .await;
                         // The MutexGuard from .lock() above is dropped here
                         // (before the match), so we can re-lock inside the
                         // match arms without deadlocking.
@@ -5475,7 +5488,168 @@ mod tests {
     use himmelblau::error::{AADSTSError, ErrorResponse, MsalError, DEVICE_AUTH_FAIL};
     use himmelblau::{MFAAuthContinue, MfaMethodInfo};
     use kanidm_hsm_crypto::structures::SealedData;
+    use std::cell::Cell;
     use zeroize::Zeroizing;
+
+    fn edge_prt_error() -> MsalError {
+        MsalError::AADSTSError(AADSTSError::new(530003, None))
+    }
+
+    #[tokio::test]
+    async fn retry_edge_prt_exchange_avoids_reauthentication_after_pin_setup() {
+        let retries = Cell::new(0);
+        let result = super::retry_edge_prt_exchange(
+            Err(edge_prt_error()),
+            Some(super::EDGE_BROWSER_CLIENT_ID),
+            async {
+                retries.set(retries.get() + 1);
+                Ok("validated token from default client")
+            },
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), "validated token from default client");
+        assert_eq!(retries.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_edge_prt_exchange_handles_structured_token_errors() {
+        let result = super::retry_edge_prt_exchange(
+            Err(MsalError::AcquireTokenFailed(ErrorResponse {
+                error: "invalid_grant".to_string(),
+                error_description: "Edge client rejected".to_string(),
+                suberror: None,
+                error_codes: vec![530003],
+            })),
+            Some(super::EDGE_BROWSER_CLIENT_ID),
+            async { Ok("validated token") },
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), "validated token");
+    }
+
+    #[tokio::test]
+    async fn retry_edge_prt_exchange_preserves_success_without_retry() {
+        let result = super::retry_edge_prt_exchange(
+            Ok("original token"),
+            Some(super::EDGE_BROWSER_CLIENT_ID),
+            async { panic!("successful exchange must not retry") },
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), "original token");
+    }
+
+    #[tokio::test]
+    async fn retry_edge_prt_exchange_preserves_non_edge_errors() {
+        for client_id in [None, Some(super::DEFAULT_APP_ID), Some("custom-app")] {
+            let result =
+                super::retry_edge_prt_exchange::<()>(Err(edge_prt_error()), client_id, async {
+                    panic!("non-Edge exchange must not retry")
+                })
+                .await;
+
+            assert!(matches!(
+                result,
+                Err(MsalError::AADSTSError(AADSTSError { code: 530003, .. }))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_edge_prt_exchange_preserves_network_and_consent_handling() {
+        for error in [
+            MsalError::RequestFailed("network down".to_string()),
+            MsalError::AcquireTokenFailed(ErrorResponse {
+                error: "invalid_grant".to_string(),
+                error_description: "Consent required".to_string(),
+                suberror: None,
+                error_codes: vec![super::CONSENT_REQUIRED],
+            }),
+        ] {
+            let result = super::retry_edge_prt_exchange::<()>(
+                Err(error),
+                Some(super::EDGE_BROWSER_CLIENT_ID),
+                async { panic!("network/consent errors must keep their existing handling") },
+            )
+            .await;
+
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_edge_prt_exchange_propagates_default_client_failure() {
+        let retries = Cell::new(0);
+        let result = super::retry_edge_prt_exchange::<()>(
+            Err(edge_prt_error()),
+            Some(super::EDGE_BROWSER_CLIENT_ID),
+            async {
+                retries.set(retries.get() + 1);
+                Err(MsalError::AADSTSError(AADSTSError::new(50076, None)))
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(MsalError::AADSTSError(AADSTSError { code: 50076, .. }))
+        ));
+        assert_eq!(retries.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_edge_prt_exchange_preserves_sspr_and_device_removal_errors() {
+        for error in [
+            MsalError::AADSTSError(AADSTSError::new(
+                super::PASSWORD_RESET_REGISTRATION_REQUIRED,
+                None,
+            )),
+            MsalError::AcquireTokenFailed(ErrorResponse {
+                error: "invalid_grant".to_string(),
+                error_description: "SSPR required".to_string(),
+                suberror: None,
+                error_codes: vec![super::PASSWORD_RESET_REGISTRATION_REQUIRED],
+            }),
+            MsalError::AADSTSError(AADSTSError::new(135011, None)),
+            MsalError::AcquireTokenFailed(ErrorResponse {
+                error: "invalid_grant".to_string(),
+                error_description: "Device removed".to_string(),
+                suberror: None,
+                error_codes: vec![DEVICE_AUTH_FAIL],
+            }),
+        ] {
+            let result = super::retry_edge_prt_exchange::<()>(
+                Err(error),
+                Some(super::EDGE_BROWSER_CLIENT_ID),
+                async { panic!("SSPR/device-removal errors must not retry with default app") },
+            )
+            .await;
+
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_edge_prt_exchange_keeps_edge_error_on_retry_transport_failure() {
+        let retries = Cell::new(0);
+        let result = super::retry_edge_prt_exchange::<()>(
+            Err(edge_prt_error()),
+            Some(super::EDGE_BROWSER_CLIENT_ID),
+            async {
+                retries.set(retries.get() + 1);
+                Err(MsalError::RequestFailed("network down".to_string()))
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(MsalError::AADSTSError(AADSTSError { code: 530003, .. }))
+        ));
+        assert_eq!(retries.get(), 1);
+    }
 
     #[tokio::test]
     async fn entra_authority_response_marks_online_without_following_redirects() {

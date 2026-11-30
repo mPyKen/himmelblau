@@ -24,6 +24,16 @@ uses the in-memory cache; the next successful PIN authentication also saves that
 cached credential. No PIN or unlocked key is retained for background renewal.
 Entra revocation and interactive reauthentication policies still apply.
 
+WorkIQ uses the upstream broker's UID-scoped account resolution, including when
+its initial Linux MSAL token request omits an account. When there is no explicit
+account, the broker passes a non-empty WorkIQ username hint to upstream for
+validation against the caller's account. The hint cannot select another account.
+For WorkIQ only, its default `nativeclient` redirect maps to the registered broker
+redirect for PRT token exchange; custom redirects are preserved. Token errors
+include the native runtime's required diagnostic `tag` without changing their
+status or context. Scopes, PIN unlock, and Entra consent and policy checks are
+unchanged.
+
 [![Azure Entra Id Authentication for Linux](img/sambaxp.png)](https://youtu.be/wCibnqVQ_bs "Azure Entra Id Authentication for Linux")
 
 ## Sponsorship

@@ -489,7 +489,82 @@ struct InteractiveSessionBroker {
     cfg: Arc<HimmelblauConfig>,
 }
 
+fn prepare_workiq_token_request(request_json: String) -> Result<String, dbus::MethodErr> {
+    let mut request: serde_json::Value = serde_json::from_str(&request_json)
+        .map_err(|e| dbus::MethodErr::failed(&format!("Invalid token request JSON: {}", e)))?;
+    let has_account =
+        !request["account"].is_null() || !request["authParameters"]["account"].is_null();
+    let Some(parameters) = request["authParameters"].as_object_mut() else {
+        return Ok(request_json);
+    };
+    if parameters.get("clientId").and_then(|id| id.as_str())
+        != Some("ba081686-5d24-4bc6-a0d6-d034ecffed87")
+    {
+        return Ok(request_json);
+    }
+
+    let mut changed = false;
+    if !has_account {
+        match parameters.get("username") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(hint)) if hint.is_empty() => {}
+            Some(serde_json::Value::String(hint)) => {
+                // Let upstream validate the hint against the peer UID, not select an account.
+                let account = serde_json::json!({"username": hint});
+                parameters.insert("account".to_string(), account);
+                changed = true;
+            }
+            Some(_) => return Err(dbus::MethodErr::failed(&"Invalid WorkIQ username hint")),
+        }
+    }
+    if parameters.get("redirectUri").and_then(|uri| uri.as_str())
+        == Some("https://login.microsoftonline.com/common/oauth2/nativeclient")
+    {
+        parameters.insert(
+            "redirectUri".to_string(),
+            serde_json::json!(
+                "ms-appx-web://microsoft.aad.brokerplugin/ba081686-5d24-4bc6-a0d6-d034ecffed87"
+            ),
+        );
+        changed = true;
+    }
+    Ok(if changed {
+        request.to_string()
+    } else {
+        request_json
+    })
+}
+
+fn complete_broker_token_response(response: String) -> Result<String, dbus::MethodErr> {
+    let mut parsed: serde_json::Value = serde_json::from_str(&response)
+        .map_err(|e| dbus::MethodErr::failed(&format!("Invalid token response JSON: {}", e)))?;
+    if let Some(error) = parsed.pointer_mut("/brokerTokenResponse/error") {
+        let error = error
+            .as_object_mut()
+            .ok_or_else(|| dbus::MethodErr::failed(&"Invalid broker token error"))?;
+        if !error.contains_key("tag") {
+            // identity_dbus_broker 0.2.1 omits the native runtime's required
+            // diagnostic tag. Zero denotes an unspecified tag, not success.
+            error.insert("tag".to_string(), serde_json::json!(0));
+            return Ok(parsed.to_string());
+        }
+    }
+    Ok(response)
+}
+
 impl InteractiveSessionBroker {
+    fn forward_token_request(
+        &self,
+        protocol_version: &str,
+        correlation_id: &str,
+        request_json: &str,
+    ) -> Result<String, dbus::MethodErr> {
+        complete_broker_token_response(self.forward(
+            "acquireTokenSilently",
+            &[protocol_version, correlation_id, request_json],
+        )?)
+    }
+
     /// Construct the serde JSON for a broker ClientRequest variant
     /// and forward it to the himmelblaud broker socket.
     fn forward(&self, method: &str, args: &[&str]) -> Result<String, dbus::MethodErr> {
@@ -661,6 +736,7 @@ impl SessionBroker for InteractiveSessionBroker {
         correlation_id: String,
         request_json: String,
     ) -> Result<String, dbus::MethodErr> {
+        let request_json = prepare_workiq_token_request(request_json)?;
         let account_id = Self::resolve_account_id(&request_json, || {
             self.forward("getAccounts", &[&protocol_version, &correlation_id, "{}"])
         })?;
@@ -669,7 +745,7 @@ impl SessionBroker for InteractiveSessionBroker {
 
         // Auth succeeded — PRT is now refreshed. Acquire the token
         // silently via the broker socket.
-        self.acquire_token_silently(protocol_version, correlation_id, request_json)
+        self.forward_token_request(&protocol_version, &correlation_id, &request_json)
     }
 
     fn acquire_token_silently(
@@ -678,10 +754,8 @@ impl SessionBroker for InteractiveSessionBroker {
         correlation_id: String,
         request_json: String,
     ) -> Result<String, dbus::MethodErr> {
-        self.forward(
-            "acquireTokenSilently",
-            &[&protocol_version, &correlation_id, &request_json],
-        )
+        let request_json = prepare_workiq_token_request(request_json)?;
+        self.forward_token_request(&protocol_version, &correlation_id, &request_json)
     }
 
     fn get_accounts(
@@ -910,6 +984,111 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
+
+    fn workiq_request() -> Value {
+        json!({"authParameters": {
+            "account": null,
+            "clientId": "ba081686-5d24-4bc6-a0d6-d034ecffed87",
+            "username": "",
+            "requestedScopes": ["example-scope"],
+            "redirectUri": "https://login.microsoftonline.com/common/oauth2/nativeclient"
+        }})
+    }
+
+    #[test]
+    fn workiq_remaps_default_redirect_without_supplying_a_missing_account() {
+        let request = workiq_request();
+        let prepared = prepare_workiq_token_request(request.to_string()).unwrap();
+        let mut expected = request;
+        expected["authParameters"]["redirectUri"] =
+            json!("ms-appx-web://microsoft.aad.brokerplugin/ba081686-5d24-4bc6-a0d6-d034ecffed87");
+        assert_eq!(serde_json::from_str::<Value>(&prepared).unwrap(), expected);
+        assert_eq!(
+            InteractiveSessionBroker::resolve_account_id(&prepared, || {
+                Ok(r#"{"accounts":[{"username":"alice@example.com"}]}"#.to_string())
+            })
+            .unwrap(),
+            "alice@example.com"
+        );
+    }
+
+    #[test]
+    fn workiq_hint_is_checked_against_upstream_session_account() {
+        for (hint, matches) in [("ALICE@example.com", true), ("bob@example.com", false)] {
+            let mut request = workiq_request();
+            request["authParameters"]["username"] = json!(hint);
+            let prepared = prepare_workiq_token_request(request.to_string()).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&prepared).unwrap()["authParameters"]["account"],
+                json!({"username": hint})
+            );
+            assert_eq!(
+                InteractiveSessionBroker::resolve_account_id(&prepared, || {
+                    Ok(r#"{"accounts":[{"username":"alice@example.com"}]}"#.to_string())
+                })
+                .is_ok(),
+                matches
+            );
+        }
+        let mut request = workiq_request();
+        request["authParameters"]["username"] = json!(42);
+        assert!(prepare_workiq_token_request(request.to_string()).is_err());
+    }
+
+    #[test]
+    fn workiq_preserves_explicit_accounts_custom_redirects_and_other_clients() {
+        let mut request = workiq_request();
+        request["authParameters"]["username"] = json!("ignored@example.com");
+        request["authParameters"]["redirectUri"] = json!("http://localhost");
+        for nested in [false, true] {
+            let mut request = request.clone();
+            let account = json!({"username": "explicit@example.com"});
+            if nested {
+                request["authParameters"]["account"] = account;
+            } else {
+                request["account"] = account;
+            }
+            let original = request.to_string();
+            assert_eq!(
+                prepare_workiq_token_request(original.clone()).unwrap(),
+                original
+            );
+        }
+        let mut other = workiq_request();
+        other["authParameters"]["clientId"] = json!("another-client");
+        other["authParameters"]["username"] = json!("not-an-account-hint");
+        let original = other.to_string();
+        assert_eq!(
+            prepare_workiq_token_request(original.clone()).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn token_errors_supply_missing_tags_without_changing_other_fields() {
+        let response = json!({
+            "brokerTokenResponse": {
+                "error": {"context": "Failed to authenticate user", "status": 1, "subStatus": 2}
+            }
+        });
+        let completed = complete_broker_token_response(response.to_string()).unwrap();
+        let mut expected = response;
+        expected["brokerTokenResponse"]["error"]["tag"] = json!(0);
+        assert_eq!(serde_json::from_str::<Value>(&completed).unwrap(), expected);
+
+        expected["brokerTokenResponse"]["error"]["tag"] = json!(123);
+        for response in [
+            expected,
+            json!({"brokerTokenResponse": {"accessToken": "synthetic-token"}}),
+        ] {
+            let original = response.to_string();
+            assert_eq!(
+                complete_broker_token_response(original.clone()).unwrap(),
+                original
+            );
+        }
+    }
 
     fn pinentry_request_bytes(command: &str, value: &str) -> usize {
         let mut escaped = value

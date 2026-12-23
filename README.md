@@ -32,10 +32,16 @@ its initial Linux MSAL token request omits an account. When there is no explicit
 account, the broker passes a non-empty WorkIQ username hint to upstream for
 validation against the caller's account. The hint cannot select another account.
 For WorkIQ only, its default `nativeclient` redirect maps to the registered broker
-redirect for PRT token exchange; custom redirects are preserved. Token errors
-include the native runtime's required diagnostic `tag` without changing their
-status or context. Scopes, PIN unlock, and Entra consent and policy checks are
-unchanged.
+redirect for PRT token exchange; custom redirects are preserved. To avoid Entra
+request loops (`AADSTS50196`) during MCP startup, the session broker reuses
+one successful silent WorkIQ bearer response in memory for up to five minutes,
+stopping one minute before token expiry. It checks the daemon's UID-scoped
+account on every lookup. Only the default WorkIQ scope qualifies; interactive
+authentication, forced refreshes, claims challenges and proof-of-possession
+requests never use a cached response. The cache is not persisted. Legacy token
+errors include numeric `tag` and `errorCode` diagnostics without changing
+their status or context. PIN unlock and Entra consent and policy checks
+remain in effect.
 
 [![Azure Entra Id Authentication for Linux](img/sambaxp.png)](https://youtu.be/wCibnqVQ_bs "Azure Entra Id Authentication for Linux")
 

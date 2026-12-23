@@ -22,11 +22,12 @@ use himmelblau_unix_common::pam::{Options, PamResultCode};
 use identity_dbus_broker::{session_broker_serve, LogLevelCallbacks, SessionBroker};
 use pinentry::PassphraseInput;
 use sd_notify::NotifyState;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::Value;
 use std::fmt;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time;
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, info};
@@ -487,20 +488,134 @@ struct InteractiveSessionBroker {
     timeout: u64,
     /// Himmelblau configuration (for main socket path, FIDO config, etc.).
     cfg: Arc<HimmelblauConfig>,
+    workiq: Option<WorkiqToken>,
 }
 
-fn prepare_workiq_token_request(request_json: String) -> Result<String, dbus::MethodErr> {
-    let mut request: serde_json::Value = serde_json::from_str(&request_json)
+const WORKIQ_CLIENT_ID: &str = "ba081686-5d24-4bc6-a0d6-d034ecffed87";
+const WORKIQ_REDIRECT: &str =
+    "ms-appx-web://microsoft.aad.brokerplugin/ba081686-5d24-4bc6-a0d6-d034ecffed87";
+const WORKIQ_SCOPE: &str = "api://workiq.svc.cloud.microsoft/.default";
+
+// One entry per session broker. MSAL can make several identical silent requests
+// during MCP startup; exchanging the PRT each time trips Entra's AADSTS50196.
+struct WorkiqToken {
+    account: Value,
+    protocol: String,
+    request: Value,
+    response: SecretString,
+    expires: SystemTime,
+    stored: Instant,
+}
+
+impl WorkiqToken {
+    fn valid(&self, now: SystemTime) -> bool {
+        self.stored.elapsed() < Duration::from_secs(300)
+            && self
+                .expires
+                .duration_since(now)
+                .is_ok_and(|remaining| remaining > Duration::from_secs(60))
+    }
+
+    fn expiry(response: &Value) -> Option<SystemTime> {
+        let token = &response["brokerTokenResponse"];
+        if response.get("error").is_some()
+            || token.get("error").is_some()
+            || token["accessTokenType"] != 0
+            || token["accessToken"].as_str()?.trim().is_empty()
+            || token["idToken"].as_str()?.trim().is_empty()
+            || token["grantedScopes"].as_str()?.trim().is_empty()
+        {
+            return None;
+        }
+        UNIX_EPOCH.checked_add(Duration::from_millis(token["expiresOn"].as_u64()?))
+    }
+}
+
+// Only ordinary silent bearer requests qualify. Keep the authority, account
+// and capabilities distinct, ignoring MSAL's per-process telemetry only.
+fn workiq_cache_key(request: &Value) -> Option<Value> {
+    let params = &request["authParameters"];
+    if params["clientId"] != WORKIQ_CLIENT_ID
+        || params["redirectUri"] != WORKIQ_REDIRECT
+        || params["requestedScopes"] != serde_json::json!([WORKIQ_SCOPE])
+        || params["authorizationType"] != 1
+        || request
+            .as_object()?
+            .keys()
+            .any(|k| !matches!(k.as_str(), "authParameters" | "account"))
+    {
+        return None;
+    }
+    // New MSAL options must go through the daemon until their semantics are known.
+    for (field, value) in params.as_object()? {
+        match field.as_str() {
+            "clientId"
+            | "redirectUri"
+            | "requestedScopes"
+            | "authorizationType"
+            | "account"
+            | "username"
+            | "authority"
+            | "decodedClaims"
+            | "additionalQueryParametersForAuthorization"
+            | "uxContextHandle" => {}
+            "popParams" if value.is_null() => {}
+            "forceRefresh" | "isTestMode" | "isSignIn" if value == false => {}
+            "accessTokenToRenew" | "password" | "enrollmentId" if value == "" => {}
+            _ => return None,
+        }
+    }
+    let mut key = request.clone();
+    let fields = key.get_mut("authParameters")?.as_object_mut()?;
+    if let Some(query) = fields.get_mut("additionalQueryParametersForAuthorization") {
+        let query = query.as_object_mut()?;
+        if query.iter().any(|(k, v)| {
+            !v.is_string()
+                || !matches!(
+                    k.as_str(),
+                    "client_session" | "msal_client_sku" | "msal_client_ver" | "x-client-xtra-sku"
+                )
+        }) {
+            return None;
+        }
+        query.remove("client_session");
+    }
+    if let Some(claims) = fields
+        .get_mut("decodedClaims")
+        .filter(|v| !v.is_null() && *v != "")
+    {
+        let mut decoded: Value = serde_json::from_str(claims.as_str()?).ok()?;
+        if let Some(session) = decoded
+            .get_mut("access_token")?
+            .as_object_mut()?
+            .remove("client_session")
+        {
+            let id = session.pointer("/values/0")?.as_str()?;
+            if session != serde_json::json!({"values": [id]}) {
+                return None;
+            }
+        }
+        if decoded != serde_json::json!({"access_token": {"xms_cc": {"values": ["CP1"]}}}) {
+            return None;
+        }
+        *claims = decoded;
+    }
+    Some(key)
+}
+
+fn prepare_workiq_token_request(request_json: String) -> Result<(String, Value), dbus::MethodErr> {
+    let mut request: Value = serde_json::from_str(&request_json)
         .map_err(|e| dbus::MethodErr::failed(&format!("Invalid token request JSON: {}", e)))?;
     let has_account =
         !request["account"].is_null() || !request["authParameters"]["account"].is_null();
-    let Some(parameters) = request["authParameters"].as_object_mut() else {
-        return Ok(request_json);
+    let Some(parameters) = request
+        .get_mut("authParameters")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok((request_json, request));
     };
-    if parameters.get("clientId").and_then(|id| id.as_str())
-        != Some("ba081686-5d24-4bc6-a0d6-d034ecffed87")
-    {
-        return Ok(request_json);
+    if parameters.get("clientId").and_then(|id| id.as_str()) != Some(WORKIQ_CLIENT_ID) {
+        return Ok((request_json, request));
     }
 
     let mut changed = false;
@@ -520,36 +635,35 @@ fn prepare_workiq_token_request(request_json: String) -> Result<String, dbus::Me
     if parameters.get("redirectUri").and_then(|uri| uri.as_str())
         == Some("https://login.microsoftonline.com/common/oauth2/nativeclient")
     {
-        parameters.insert(
-            "redirectUri".to_string(),
-            serde_json::json!(
-                "ms-appx-web://microsoft.aad.brokerplugin/ba081686-5d24-4bc6-a0d6-d034ecffed87"
-            ),
-        );
+        parameters.insert("redirectUri".to_string(), Value::from(WORKIQ_REDIRECT));
         changed = true;
     }
-    Ok(if changed {
+    let json = if changed {
         request.to_string()
     } else {
         request_json
-    })
+    };
+    Ok((json, request))
 }
 
-fn complete_broker_token_response(response: String) -> Result<String, dbus::MethodErr> {
+fn complete_broker_token_response(
+    response: String,
+) -> Result<(String, Option<SystemTime>), dbus::MethodErr> {
     let mut parsed: serde_json::Value = serde_json::from_str(&response)
         .map_err(|e| dbus::MethodErr::failed(&format!("Invalid token response JSON: {}", e)))?;
     if let Some(error) = parsed.pointer_mut("/brokerTokenResponse/error") {
         let error = error
             .as_object_mut()
             .ok_or_else(|| dbus::MethodErr::failed(&"Invalid broker token error"))?;
-        if !error.contains_key("tag") {
-            // identity_dbus_broker 0.2.1 omits the native runtime's required
-            // diagnostic tag. Zero denotes an unspecified tag, not success.
-            error.insert("tag".to_string(), serde_json::json!(0));
-            return Ok(parsed.to_string());
+        if !error.contains_key("tag") || !error.contains_key("errorCode") {
+            // identity_dbus_broker 0.2.1 omits both native diagnostics.
+            // Zero means unspecified; the error object still denotes failure.
+            error.entry("tag").or_insert(Value::from(0));
+            error.entry("errorCode").or_insert(Value::from(0));
+            return Ok((parsed.to_string(), None));
         }
     }
-    Ok(response)
+    Ok((response, WorkiqToken::expiry(&parsed)))
 }
 
 impl InteractiveSessionBroker {
@@ -558,7 +672,7 @@ impl InteractiveSessionBroker {
         protocol_version: &str,
         correlation_id: &str,
         request_json: &str,
-    ) -> Result<String, dbus::MethodErr> {
+    ) -> Result<(String, Option<SystemTime>), dbus::MethodErr> {
         complete_broker_token_response(self.forward(
             "acquireTokenSilently",
             &[protocol_version, correlation_id, request_json],
@@ -623,14 +737,20 @@ impl InteractiveSessionBroker {
             .map_err(|e| dbus::MethodErr::failed(&format!("invalid UTF-8: {}", e)))
     }
 
-    /// Resolve the caller's session account and reject any supplied username
-    /// that does not match it before starting interactive authentication.
     fn resolve_account_id(
         request_json: &str,
         get_accounts: impl FnOnce() -> Result<String, dbus::MethodErr>,
     ) -> Result<String, dbus::MethodErr> {
-        let request: serde_json::Value = serde_json::from_str(request_json)
+        let request = serde_json::from_str(request_json)
             .map_err(|e| dbus::MethodErr::failed(&format!("Invalid broker request: {}", e)))?;
+        Self::resolve_account(&request, get_accounts).map(|(username, _)| username)
+    }
+
+    /// Reject any supplied username that does not match the sole UID-scoped account.
+    fn resolve_account(
+        request: &Value,
+        get_accounts: impl FnOnce() -> Result<String, dbus::MethodErr>,
+    ) -> Result<(String, Value), dbus::MethodErr> {
         let request = request.as_object().ok_or_else(|| {
             dbus::MethodErr::failed(&"Invalid broker request: expected an object")
         })?;
@@ -668,13 +788,16 @@ impl InteractiveSessionBroker {
         let response = get_accounts()?;
         let response: serde_json::Value = serde_json::from_str(&response)
             .map_err(|e| dbus::MethodErr::failed(&format!("Invalid accounts response: {}", e)))?;
-        let account_id = response
+        let account = response
             .get("accounts")
             .and_then(|accounts| accounts.as_array())
             .filter(|accounts| accounts.len() == 1)
             .and_then(|accounts| accounts.first())
-            .and_then(|account| account.get("username"))
-            .and_then(|username| username.as_str())
+            .ok_or_else(|| {
+                dbus::MethodErr::failed(&"Unable to resolve session account username")
+            })?;
+        let account_id = account["username"]
+            .as_str()
             .filter(|username| !username.trim().is_empty())
             .ok_or_else(|| {
                 dbus::MethodErr::failed(&"Unable to resolve session account username")
@@ -686,11 +809,12 @@ impl InteractiveSessionBroker {
         {
             return Err(dbus::MethodErr::failed(&"Invalid request for user!"));
         }
-        Ok(account_id.to_string())
+        Ok((account_id.to_string(), account.clone()))
     }
 
     /// Drive an interactive auth via pinentry to re-prime the daemon cache.
-    fn run_interactive_auth(&self, account_id: &str) -> Result<(), dbus::MethodErr> {
+    fn run_interactive_auth(&mut self, account_id: &str) -> Result<(), dbus::MethodErr> {
+        self.workiq = None;
         authenticate_with_retry(
             |msg_printer| {
                 if !interactive_session_available() {
@@ -736,8 +860,8 @@ impl SessionBroker for InteractiveSessionBroker {
         correlation_id: String,
         request_json: String,
     ) -> Result<String, dbus::MethodErr> {
-        let request_json = prepare_workiq_token_request(request_json)?;
-        let account_id = Self::resolve_account_id(&request_json, || {
+        let (request_json, request) = prepare_workiq_token_request(request_json)?;
+        let (account_id, _) = Self::resolve_account(&request, || {
             self.forward("getAccounts", &[&protocol_version, &correlation_id, "{}"])
         })?;
 
@@ -746,6 +870,7 @@ impl SessionBroker for InteractiveSessionBroker {
         // Auth succeeded — PRT is now refreshed. Acquire the token
         // silently via the broker socket.
         self.forward_token_request(&protocol_version, &correlation_id, &request_json)
+            .map(|(reply, _)| reply)
     }
 
     fn acquire_token_silently(
@@ -754,8 +879,48 @@ impl SessionBroker for InteractiveSessionBroker {
         correlation_id: String,
         request_json: String,
     ) -> Result<String, dbus::MethodErr> {
-        let request_json = prepare_workiq_token_request(request_json)?;
-        self.forward_token_request(&protocol_version, &correlation_id, &request_json)
+        let (request_json, request) = prepare_workiq_token_request(request_json)?;
+        let Some(key) = workiq_cache_key(&request) else {
+            if request["authParameters"]["clientId"] == WORKIQ_CLIENT_ID {
+                self.workiq = None;
+            }
+            return self
+                .forward_token_request(&protocol_version, &correlation_id, &request_json)
+                .map(|(reply, _)| reply);
+        };
+        // Revalidate both explicit usernames and the prepared WorkIQ hint
+        // against the daemon's current socket peer, even on a cache hit.
+        let previous = self.workiq.take();
+        let (_, account) = Self::resolve_account(&request, || {
+            self.forward("getAccounts", &[&protocol_version, &correlation_id, "{}"])
+        })?;
+        if let Some(entry) = previous.filter(|entry| {
+            entry.protocol == protocol_version
+                && entry.request == key
+                && entry.account == account
+                && entry.valid(SystemTime::now())
+        }) {
+            let reply = entry.response.expose_secret().to_owned();
+            self.workiq = Some(entry);
+            return Ok(reply);
+        }
+
+        let (reply, expires) =
+            self.forward_token_request(&protocol_version, &correlation_id, &request_json)?;
+        if let Some(expires) = expires {
+            let entry = WorkiqToken {
+                account,
+                protocol: protocol_version,
+                request: key,
+                response: SecretString::from(reply.clone()),
+                expires,
+                stored: Instant::now(),
+            };
+            if entry.valid(SystemTime::now()) {
+                self.workiq = Some(entry);
+            }
+        }
+        Ok(reply)
     }
 
     fn get_accounts(
@@ -776,6 +941,7 @@ impl SessionBroker for InteractiveSessionBroker {
         correlation_id: String,
         request_json: String,
     ) -> Result<String, dbus::MethodErr> {
+        self.workiq = None;
         self.forward(
             "removeAccount",
             &[&protocol_version, &correlation_id, &request_json],
@@ -933,6 +1099,7 @@ async fn main() -> ExitCode {
                 broker_sock_path: broker_sock,
                 timeout,
                 cfg: broker_cfg,
+                workiq: None,
             },
             "himmelblau_broker",
             log_callbacks,
@@ -991,15 +1158,197 @@ mod tests {
             "account": null,
             "clientId": "ba081686-5d24-4bc6-a0d6-d034ecffed87",
             "username": "",
-            "requestedScopes": ["example-scope"],
+            "authority": "https://login.microsoftonline.com/common",
+            "authorizationType": 1,
+            "accessTokenToRenew": "",
+            "enrollmentId": "",
+            "isSignIn": false,
+            "isTestMode": false,
+            "password": "",
+            "popParams": null,
+            "uxContextHandle": -1,
+            "requestedScopes": ["api://workiq.svc.cloud.microsoft/.default"],
             "redirectUri": "https://login.microsoftonline.com/common/oauth2/nativeclient"
         }})
     }
 
     #[test]
+    fn workiq_burst_checks_the_session_but_exchanges_only_once() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!("wiq-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut broker = InteractiveSessionBroker {
+            broker_sock_path: path.to_str().unwrap().to_owned(),
+            timeout: 3,
+            cfg: Arc::new(HimmelblauConfig::new(Some("/dev/null")).unwrap()),
+            workiq: None,
+        };
+        let expires = (SystemTime::now() + Duration::from_secs(3600))
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let success = json!({"brokerTokenResponse": {
+            "accessToken": "synthetic", "accessTokenType": 0, "expiresOn": expires,
+            "idToken": "synthetic-id", "grantedScopes": "User.Read"
+        }});
+        let response = success.clone();
+        let daemon = std::thread::spawn(move || {
+            let mut exchanges = 0;
+            let mut lookups = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut messages =
+                    serde_json::Deserializer::from_reader(&stream).into_iter::<Value>();
+                let Some(request) = messages.next() else {
+                    break;
+                };
+                let request = request.unwrap();
+                let reply = if request.get("getAccounts").is_some() {
+                    lookups += 1;
+                    json!({"accounts": [{
+                        "username": "alice@example.com", "homeAccountId": if lookups > 4 {"new"} else {"original"}
+                    }]})
+                } else {
+                    assert!(request.get("acquireTokenSilently").is_some());
+                    exchanges += 1;
+                    if exchanges == 1 {
+                        response.clone()
+                    } else {
+                        json!({"brokerTokenResponse": {"error": {
+                            "context": "Failed to authenticate user", "status": 0, "subStatus": 0
+                        }}})
+                    }
+                };
+                stream.write_all(reply.to_string().as_bytes()).unwrap();
+            }
+            (lookups, exchanges)
+        });
+        let replies: Vec<Value> = (0..6)
+            .map(|i| {
+                let mut request = workiq_request();
+                request["authParameters"]["account"] =
+                    json!({"username":"alice@example.com"});
+                request["authParameters"]["additionalQueryParametersForAuthorization"] =
+                    json!({"client_session": i.to_string(), "msal_client_sku": "MSAL.Net",
+                        "msal_client_ver": "test", "x-client-xtra-sku": "test"});
+                request["authParameters"]["decodedClaims"] = json!({"access_token": {
+                    "client_session": {"values": [i.to_string()]},
+                    "xms_cc": {"values": ["CP1"]}
+                }})
+                .to_string()
+                .into();
+                let reply = broker
+                    .acquire_token_silently("1".to_owned(), i.to_string(), request.to_string())
+                    .unwrap();
+                serde_json::from_str(&reply).unwrap()
+            })
+            .collect();
+        drop(std::os::unix::net::UnixStream::connect(&path).unwrap());
+        let counts = daemon.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(counts, (6, 3));
+        for reply in &replies[..4] {
+            assert_eq!(reply, &success);
+        }
+        for reply in &replies[4..] {
+            assert!(reply["brokerTokenResponse"]["error"].is_object());
+        }
+    }
+
+    #[test]
+    fn workiq_challenges_and_nondefault_grants_bypass_reuse() {
+        let mut request = workiq_request();
+        request["authParameters"]["redirectUri"] = json!(WORKIQ_REDIRECT);
+        let key = workiq_cache_key(&request).unwrap();
+        for (field, value) in [
+            ("clientId", json!("another-client")),
+            ("redirectUri", json!("http://localhost")),
+            ("requestedScopes", json!([WORKIQ_SCOPE, "Mail.Read"])),
+            ("forceRefresh", json!(true)),
+            ("authorizationType", json!(6)),
+            ("unknownOption", json!(true)),
+            ("accessTokenToRenew", json!("old")),
+            (
+                "popParams",
+                json!({"authenticationScheme":"Pop","kid":"test"}),
+            ),
+            (
+                "decodedClaims",
+                json!(r#"{"access_token":{"acrs":{"essential":true}}}"#),
+            ),
+            ("decodedClaims", json!("not json")),
+            ("decodedClaims", json!("[]")),
+            ("decodedClaims", json!("true")),
+            ("decodedClaims", json!(r#"{"access_token":null}"#)),
+            (
+                "additionalQueryParametersForAuthorization",
+                json!({"prompt":"login"}),
+            ),
+            (
+                "additionalQueryParametersForAuthorization",
+                json!({"client_session": {"prompt":"login"}}),
+            ),
+        ] {
+            let mut changed = request.clone();
+            changed["authParameters"][field] = value;
+            assert!(workiq_cache_key(&changed).is_none(), "{field}");
+        }
+        for (field, value) in [
+            (
+                "authority",
+                json!("https://login.microsoftonline.com/another"),
+            ),
+            ("account", json!({"username":"other@example.com"})),
+            ("username", json!("other@example.com")),
+            (
+                "decodedClaims",
+                json!(r#"{"access_token":{"xms_cc":{"values":["CP1"]}}}"#),
+            ),
+        ] {
+            let mut changed = request.clone();
+            changed["authParameters"][field] = value;
+            assert_ne!(workiq_cache_key(&changed).as_ref(), Some(&key), "{field}");
+        }
+        request["authParameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("authorizationType");
+        assert!(workiq_cache_key(&request).is_none());
+    }
+
+    #[test]
+    fn workiq_never_extends_expiry_or_reuses_incomplete_responses() {
+        let now = UNIX_EPOCH + Duration::from_secs(1700000000);
+        let mut reply = json!({"brokerTokenResponse": {
+            "accessToken": "synthetic", "accessTokenType": 0, "expiresOn": 1700000123000_u64,
+            "idToken": "synthetic-id", "grantedScopes": "User.Read"
+        }});
+        let mut entry = WorkiqToken {
+            account: Value::Null,
+            protocol: "1".to_owned(),
+            request: Value::Null,
+            response: SecretString::from(reply.to_string()),
+            stored: Instant::now(),
+            expires: WorkiqToken::expiry(&reply).unwrap(),
+        };
+        assert!(entry.valid(now));
+        assert!(!entry.valid(now + Duration::from_secs(63)));
+        assert!(!entry.valid(now + Duration::from_secs(124)));
+        entry.stored -= Duration::from_secs(300);
+        assert!(!entry.valid(now));
+        reply["brokerTokenResponse"]["accessToken"] = json!("");
+        assert!(WorkiqToken::expiry(&reply).is_none());
+        reply["brokerTokenResponse"]["accessToken"] = json!("synthetic");
+        reply["brokerTokenResponse"]["error"] = json!({"status":1});
+        assert!(WorkiqToken::expiry(&reply).is_none());
+    }
+
+    #[test]
     fn workiq_remaps_default_redirect_without_supplying_a_missing_account() {
         let request = workiq_request();
-        let prepared = prepare_workiq_token_request(request.to_string()).unwrap();
+        let (prepared, _) = prepare_workiq_token_request(request.to_string()).unwrap();
         let mut expected = request;
         expected["authParameters"]["redirectUri"] =
             json!("ms-appx-web://microsoft.aad.brokerplugin/ba081686-5d24-4bc6-a0d6-d034ecffed87");
@@ -1018,7 +1367,7 @@ mod tests {
         for (hint, matches) in [("ALICE@example.com", true), ("bob@example.com", false)] {
             let mut request = workiq_request();
             request["authParameters"]["username"] = json!(hint);
-            let prepared = prepare_workiq_token_request(request.to_string()).unwrap();
+            let (prepared, _) = prepare_workiq_token_request(request.to_string()).unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(&prepared).unwrap()["authParameters"]["account"],
                 json!({"username": hint})
@@ -1051,7 +1400,7 @@ mod tests {
             }
             let original = request.to_string();
             assert_eq!(
-                prepare_workiq_token_request(original.clone()).unwrap(),
+                prepare_workiq_token_request(original.clone()).unwrap().0,
                 original
             );
         }
@@ -1060,31 +1409,41 @@ mod tests {
         other["authParameters"]["username"] = json!("not-an-account-hint");
         let original = other.to_string();
         assert_eq!(
-            prepare_workiq_token_request(original.clone()).unwrap(),
+            prepare_workiq_token_request(original.clone()).unwrap().0,
             original
         );
     }
 
     #[test]
-    fn token_errors_supply_missing_tags_without_changing_other_fields() {
+    fn token_errors_supply_native_diagnostics_without_changing_other_fields() {
         let response = json!({
             "brokerTokenResponse": {
                 "error": {"context": "Failed to authenticate user", "status": 1, "subStatus": 2}
             }
         });
-        let completed = complete_broker_token_response(response.to_string()).unwrap();
+        let (completed, expiry) = complete_broker_token_response(response.to_string()).unwrap();
+        assert!(expiry.is_none());
         let mut expected = response;
         expected["brokerTokenResponse"]["error"]["tag"] = json!(0);
+        expected["brokerTokenResponse"]["error"]["errorCode"] = json!(0);
         assert_eq!(serde_json::from_str::<Value>(&completed).unwrap(), expected);
 
         expected["brokerTokenResponse"]["error"]["tag"] = json!(123);
+        let mut missing_code = expected.clone();
+        missing_code["brokerTokenResponse"]["error"]
+            .as_object_mut()
+            .unwrap()
+            .remove("errorCode");
+        let (completed, _) = complete_broker_token_response(missing_code.to_string()).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&completed).unwrap(), expected);
+        expected["brokerTokenResponse"]["error"]["errorCode"] = json!(456);
         for response in [
             expected,
             json!({"brokerTokenResponse": {"accessToken": "synthetic-token"}}),
         ] {
             let original = response.to_string();
             assert_eq!(
-                complete_broker_token_response(original.clone()).unwrap(),
+                complete_broker_token_response(original.clone()).unwrap().0,
                 original
             );
         }
